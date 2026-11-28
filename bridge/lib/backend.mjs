@@ -12,7 +12,7 @@ export function readBackendConfig() {
   }
 }
 
-export function backendOptions(cfg = {}, { pipeline = false, env = process.env } = {}) {
+export function backendOptions(cfg = {}, { pipeline = false, foreground = false, env = process.env } = {}) {
   const backend = cfg.backend || 'codex';
   if (backend !== 'codex' || (cfg.pipelineBackend && cfg.pipelineBackend !== 'codex')) throw new Error('Dawn 只使用 Codex；请移除旧后端配置');
   // Pass the runtime settings the model client needs, including an optional API login.
@@ -32,6 +32,7 @@ export function backendOptions(cfg = {}, { pipeline = false, env = process.env }
     bin: cfg.codexBin || 'codex',
     model: cfg.model || null,
     effort: cfg.effort || 'high',
+    serviceTier: foreground && !pipeline && cfg.chatServiceTier === 'fast' ? 'priority' : 'default',
     env: childEnv,
   };
 }

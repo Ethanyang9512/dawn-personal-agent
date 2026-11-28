@@ -1,6 +1,6 @@
 {
   "name": "dawn-personal-agent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "A self-hosted, single-user WeChat agent with source-linked memory and an Obsidian notebook.",
   "type": "module",

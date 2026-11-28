@@ -11,6 +11,8 @@ import { validateExperienceChange, applyExperienceChange, selectExperiences, exp
 import { reviewStep, verifyExperienceReview } from './experience-review.mjs';
 import { prepareTaskFeedback, rememberTaskResult, verifyUserEdit } from './task-feedback.mjs';
 import { completionMessage } from './task-delivery.mjs';
+import { podcastDefinition, podcastTask } from './podcast-request.mjs';
+import { acceptedEpisodeTask, slotTaskId } from './podcast-slot.mjs';
 
 const clone = value => structuredClone(value);
 const terminalDelivery = new Set(['wechat_accepted', 'partially_accepted', 'unknown', 'withdrawn', 'local']);
@@ -79,7 +81,7 @@ export function createTaskRuntime(options) {
   let active = null, timer = null, stopping = false, syncing = false;
   const notifying = new Set();
   const save = () => writeTaskJson(paths.statePath, state);
-  const contextChanged = attempt => attempt.jobContextRevision == null && options.contextRevision && attempt.contextRevision !== options.contextRevision();
+  const contextChanged = attempt => !attempt.podcast && attempt.jobContextRevision == null && options.contextRevision && attempt.contextRevision !== options.contextRevision();
   const eventFor = id => Object.values(state.tasks).flatMap(t => Object.values(t.events)).find(e => e.id === id);
   const invalidateEvents = task => { for (const event of Object.values(task.events)) event.withdrawRequestedAt ||= now(); };
   function event(task, kind, summary) {
@@ -92,7 +94,7 @@ export function createTaskRuntime(options) {
     if (!task.events[id]) task.events[id] = {
       id, progressKey, taskId: task.id, kind, createdAt: now(), inputRevision: task.inputRevision,
       text: kind === 'completed' ? completionMessage(task, summary) : `任务「${task.title}」${kind === 'waiting' ? '需要补充信息' : '暂时停在这里'}。\n${summary.slice(0, 600)}`,
-      delivery: { status: task.notify ? 'pending' : 'local', updatedAt: now() },
+      delivery: { status: task.notify && (!task.podcast?.slot || kind === 'completed') ? 'pending' : 'local', updatedAt: now() },
     };
   }
   function block(task, error) {
@@ -202,6 +204,22 @@ export function createTaskRuntime(options) {
   }
   function applyCommand(request) {
     let task = state.tasks[request.taskId];
+    if (request.action === 'podcast') {
+      if (!options.podcastEnabled) throw taskError('PODCAST_DISABLED', '本机尚未启用播客对接');
+      if (task?.podcast) return task;
+      const definition = podcastDefinition(request, state);
+      if (definition.podcast.op === 'produce' && definition.podcast.selector !== '挑一期') {
+        const ongoing = Object.values(state.tasks).find(t => t.podcast?.op === 'produce' && !t.podcast.slot && ['queued', 'running'].includes(t.status)
+          && t.podcast.selector === definition.podcast.selector);
+        if (ongoing) return ongoing;
+      }
+      task = applyCommand({ ...request, action: 'create', task: definition.task });
+      task.podcast = definition.podcast;
+      return task;
+    }
+    if (task?.podcast && !['pause', 'cancel', 'resume', 'notify'].includes(request.action)) {
+      throw taskError('PODCAST_REQUEST', '请用播客入口指定新要求，已交付的期号和版本会保留。');
+    }
     if (request.action === 'feedback') {
       const { entry, duplicate, revise } = prepareTaskFeedback(task, request.feedback, state.tasks, paths.artifactRoot, now());
       if (duplicate) return task;
@@ -351,10 +369,25 @@ export function createTaskRuntime(options) {
     withAutomationControlLock(paths.controlPath, () => {
       const control = readTaskJson(paths.controlPath, { version: 1, requests: [] });
       if (control.version !== 1 || !Array.isArray(control.requests)) throw taskError('TASK_CONTROL_INVALID', '任务控制文件无效');
-      if (!control.requests.length) return;
+      const grant = options.podcastGrant?.(), id = grant && slotTaskId(grant.slot);
+      const register = id && !state.tasks[id] && options.podcastRecipient?.();
+      if (!control.requests.length && !register) return;
+      if (register) {
+        const podcast = { op: 'produce', selector: grant.episode, episode: grant.episode, version: grant.version, slot: { ...grant } };
+        const def = podcastTask(id, podcast, '定期播客短读', '将这次排期的已审核版本交付给当前绑定的本人', '桌面审核排期 ' + grant.slot);
+        const task = applyCommand({ action: 'create', taskId: id, task: def.task });
+        task.podcast = podcast;
+        state.receipts[id] = { status: 'accepted', taskId: id, at: now() };
+      }
       for (const request of control.requests) {
+        // The shared control is also available to chat. Its slot entry is a wake-up, never an authorization.
+        if (request.action === 'podcast-slot') continue;
         if (state.receipts[request.requestId]) continue;
         try {
+          const reserved = [request.taskId, request.task?.id, request.requestId].some(id =>
+            typeof id === 'string' && /^podcast-slot-\d{4}-\d{2}-\d{2}$/.test(id) &&
+            (state.tasks[id]?.podcast?.slot || (options.podcastEnabled && !state.tasks[id])));
+          if (reserved) throw taskError('DESKTOP_SLOT', '定期播客排期由本机操作者维护，点播和追问使用播客入口');
           if (request.action === 'experience') {
             const entry = recordExperience(request.experience);
             state.receipts[request.requestId] = { status: 'accepted', experienceId: entry.id, revision: entry.revision, experienceStatus: entry.status, at: now() };
@@ -374,8 +407,31 @@ export function createTaskRuntime(options) {
         }
       }
       save(); // 先持久化任务与回执，再移除请求；崩溃重放按 requestId 去重。
-      writeTaskJson(paths.controlPath, { version: 1, requests: [] });
+      if (control.requests.length) writeTaskJson(paths.controlPath, { version: 1, requests: [] });
     });
+  }
+  function checkPodcastSlots() {
+    let changed = false;
+    for (const task of Object.values(state.tasks)) {
+      const slot = task.podcast?.slot;
+      if (!slot || task.slotStop || task.status === 'blocked') continue;
+      const completed = Object.values(task.events).find(e => e.kind === 'completed');
+      if (completed?.delivery.status === 'wechat_accepted' || completed?.delivery.reason === 'artifact_unavailable') continue;
+      const recipient = options.podcastRecipient?.(), clock = Date.parse(now());
+      const reason = recipient && recipient !== slot.recipient ? 'owner_changed'
+        : acceptedEpisodeTask(state, slot.episode, slot.version, slot.pdfSha256, task.id) ? 'already_delivered'
+        : completed?.delivery.status === 'unknown' ? 'unconfirmed_part' : clock >= slot.expiresAt ? 'slot_expired'
+        : options.podcastApproval && !options.podcastApproval(slot) ? 'schedule_changed' : null;
+      if (!reason) continue;
+      task.slotStop = reason;
+      if (['queued','running'].includes(task.status)) {
+        task.status = 'cancelled';
+        if (active?.taskId === task.id) active.handle.cancel();
+      }
+      for (const e of Object.values(task.events)) if (e.delivery.status !== 'local') { e.withdrawRequestedAt ||= now(); e.withdrawReason = reason; }
+      changed = true;
+    }
+    if (changed) save();
   }
   function withdrawEvents() {
     const removed = Object.values(state.tasks).flatMap(task => Object.values(task.events))
@@ -394,7 +450,7 @@ export function createTaskRuntime(options) {
   function sync() {
     if (syncing || stopping) return;
     syncing = true;
-    try { consumeCommands(); reconcileContexts(); reconcileExperiences(); withdrawEvents(); } finally { syncing = false; }
+    try { consumeCommands(); checkPodcastSlots(); reconcileContexts(); reconcileExperiences(); withdrawEvents(); } finally { syncing = false; }
   }
   function readReport(task, attempt) {
     const file = path.join(attempt.directory, 'checkpoint.json');
@@ -428,6 +484,11 @@ export function createTaskRuntime(options) {
     const checked = readReport(task, attempt);
     if (!checked) return false;
     const { report, artifacts } = checked;
+    if (['produce', 'lookup'].includes(task.podcast?.op) && report.status === 'done') {
+      const record = readTaskJson(artifacts.find(a => a.name === '播客记录.json').path, null);
+      if (task.podcast.op === 'produce') task.podcastEdition = record;
+      if (task.podcast.op === 'lookup' && !record.attachExcerpt) artifacts.find(a => a.name === '原话与译文.md').audience = 'internal';
+    }
     attempt.status = report.status === 'done' ? 'completed' : 'waiting'; attempt.endedAt = now();
     task.updatedAt = now(); delete task.blocker;
     if (report.status === 'waiting') {
@@ -502,14 +563,15 @@ export function createTaskRuntime(options) {
       }
       if (!acceptReport(task, attempt)) {
         attempt.status = 'failed'; attempt.endedAt = now();
-        block(task, taskError(result.timedOut ? 'TASK_TIMEOUT' : 'CHECKPOINT_MISSING', '这一步没有留下可验收的检查点；成果保留，可补充要求或恢复任务。'));
+        if (task.podcast && result.errorText) block(task, taskError('PODCAST_HOST', result.errorText));
+        else block(task, taskError(result.timedOut ? 'TASK_TIMEOUT' : 'CHECKPOINT_MISSING', '这一步没有留下可验收的检查点；成果保留，可补充要求或恢复任务。'));
       }
     } catch (error) { attempt.status = 'failed'; attempt.endedAt = now(); block(task, error); }
     save();
   }
   function launch(task) {
     let contextRevision;
-    try { verifyCheckpointArtifacts(task); verifyUserEdit(task); contextRevision = options.contextRevision?.() || null; } catch (error) { block(task, error); save(); return; }
+    try { verifyCheckpointArtifacts(task); verifyUserEdit(task); contextRevision = task.podcast ? null : options.contextRevision?.() || null; } catch (error) { block(task, error); save(); return; }
     if (options.experienceEnabled && task.routine?.name === 'job-preparation' && task.experienceInputRevision !== task.inputRevision) {
       const selected = selectExperiences(state, task);
       task.experienceChanges = (task.experienceRefs || []).map(ref => ({ prior: ref, current: experienceView(state, ref.id) }))
@@ -523,6 +585,7 @@ export function createTaskRuntime(options) {
     const directory = path.join(paths.artifactRoot, task.id, '执行记录', step.id, id);
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const attempt = { id, stepIndex: task.stepIndex, inputRevision: task.inputRevision, directory, contextRevision, jobContextRevision: task.context?.revision,
+      ...(task.podcast ? { podcast: true } : {}),
       experienceRefs: (task.experienceRefs || []).map(ref => ({ id: ref.id, revision: ref.revision })),
       startedAt: now(), status: 'running', sessionId: null };
     task.attempts.push(attempt); task.status = 'running'; task.updatedAt = now(); save();
@@ -579,7 +642,10 @@ export function createTaskRuntime(options) {
     if (e.withdrawRequestedAt && !['wechat_accepted', 'partially_accepted', 'unknown'].includes(status) && !fullyWithdrawn) return false;
     if (e.delivery.status === 'wechat_accepted' && status !== 'wechat_accepted') return false;
     if (e.delivery.status === 'partially_accepted' && !['partially_accepted', 'wechat_accepted'].includes(status)) return false;
-    e.delivery = { ...e.delivery, ...details, status, updatedAt: now() }; save(); return true;
+    const at = now();
+    e.delivery = { ...e.delivery, ...details, status, updatedAt: at };
+    if (status === 'queued' && state.tasks[e.taskId]?.podcast) e.delivery.enqueuedAt ||= at;
+    save(); return true;
   }
   function start() {
     if (timer) return;

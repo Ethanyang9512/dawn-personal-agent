@@ -10,7 +10,7 @@ export function runCodex({ bin = 'codex', cwd, prompt, sessionId, model = null, 
   const pipeline = env?.DAWN_GUARD_MODE === 'pipeline';
   const args = ['exec', '--json', '--color', 'never', '--skip-git-repo-check',
     ...(model ? ['-m', model] : []), '-c', `model_reasoning_effort=${JSON.stringify(effort)}`,
-    '-c', 'approval_policy="never"', '-c', `sandbox_mode="${pipeline ? 'read-only' : 'workspace-write'}"`,
+    '-c', 'service_tier="default"', '-c', 'approval_policy="never"', '-c', `sandbox_mode="${pipeline ? 'read-only' : 'workspace-write'}"`,
     '-c', `web_search="${pipeline ? 'disabled' : 'live'}"`];
   if (pipeline) args.push('--ephemeral', '--disable', 'shell_tool', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks');
   if (voice) args.push('-c', `developer_instructions=${JSON.stringify(voice)}`);
@@ -39,7 +39,12 @@ export function runCodex({ bin = 'codex', cwd, prompt, sessionId, model = null, 
     try { event = JSON.parse(line); } catch { if (line.trim()) noteError(line); return; }
     if (event.type === 'thread.started') out.sessionId = event.thread_id;
     if (event.type === 'rate_limit' || event.type === 'rate_limit_event') out.rateLimit = event.rate_limit_info || null;
-    if (event.type === 'turn.completed') completed = true;
+    if (event.type === 'turn.completed') {
+      completed = true;
+      if (event.usage && typeof event.usage === 'object') {
+        out.usage = Object.fromEntries(Object.entries(event.usage).filter(([, value]) => Number.isFinite(value)));
+      }
+    }
     if (event.type === 'turn.failed') { out.isError = true; out.errorText = event.error?.message || 'Codex 执行失败'; }
     if (event.type === 'error') noteError(event.message || event.error?.message || 'Codex 连接错误');
     const item = event.item;

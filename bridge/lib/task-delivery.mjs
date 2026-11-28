@@ -8,5 +8,6 @@ export function userArtifacts(task) {
 }
 
 export function completionMessage(task, summary) {
+  if (task.podcast) return [summary, ...userArtifacts(task).map(a => `[[发送文件: ${a.path}]]`)].join('\n');
   return [`任务「${task.title}」已完成。`, summary.slice(0, 600), ...userArtifacts(task).map(artifact => `[[发送文件: ${artifact.path}]]`)].filter(Boolean).join('\n');
 }

@@ -27,7 +27,8 @@ function init() {
   const defaults = {
     backend: 'codex', codexBin: 'codex', codexHome: path.join(home, 'codex'),
     workspace: path.join(home, 'workspace'), obsidianVault: path.join(home, 'vault'),
-    model: null, effort: 'high', proxy: null, alert: { mac: false }
+    model: null, effort: 'high', chatServiceTier: 'standard', singleTextMergeSeconds: 0.35,
+    proxy: null, alert: { mac: false }
   };
   initialFile(configFile, JSON.stringify(defaults, null, 2) + '\n');
   const cfg = readConfig();
@@ -61,7 +62,7 @@ function readConfig() {
 
 async function main() {
   if (command === 'help' || command === '--help') {
-    console.log('dawn init | codex-login | login [--no-open] | start | status | digest [--send] [--date YYYY-MM-DD] | review [--send] [--days N]');
+    console.log('dawn init | codex-login | login [--no-open] | start | status | digest [--send] [--date YYYY-MM-DD] | review [--send] [--days N] | podcast-slot submit|status YYYY-MM-DD EP VERSION');
     return;
   }
   if (command === 'init') return init();
@@ -78,11 +79,29 @@ async function main() {
     process.exitCode = result.status ?? 1;
     return;
   }
+  if (command === 'podcast-slot') {
+    if (['DAWN_MEMORY_USER_MESSAGES','DAWN_TASKS_CONTROL','DAWN_PERSISTENT_TASK','DAWN_GUARD_MODE'].some(key => key in process.env))
+      throw new Error('播客排期入口只供本机操作者使用。');
+    const { desktopPodcastSlot, podcastProject } = await import('../bridge/lib/podcast-slot.mjs');
+    const project = podcastProject(cfg);
+    if (!project) throw new Error('请先设置 podcastProjectRoot 以启用播客对接。');
+    const paths = { statePath: cfg.taskStatePath || path.join(cfg.workspace, 'state/tasks.json'),
+      controlPath: cfg.taskControlPath || path.join(cfg.workspace, 'state/task-control.json'),
+      artifactRoot: cfg.taskArtifactRoot || path.join(cfg.workspace, '发出/tasks') };
+    try { console.log(JSON.stringify(desktopPodcastSlot(args, { home, project, paths }))); }
+    catch (error) {
+      console.log(JSON.stringify({ status: 'error', reason: error.reason || 'host_error', message: error.exitCode ? error.message : '无法读取或保存本机排期记录' }));
+      process.exitCode = error.exitCode || 1;
+    }
+    return;
+  }
   if (command === 'status') {
     const file = path.join(home, 'state', 'health.json');
     const health = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
     console.log(JSON.stringify({ paired: fs.existsSync(path.join(home, 'state', 'account.json')),
-      lastPollOkAt: health.lastPollOkAt || null, startedAt: health.startedAt || null, inbox: health.inbox || {} }, null, 2));
+      lastPollOkAt: health.lastPollOkAt || null, startedAt: health.startedAt || null, inbox: health.inbox || {},
+      chatServiceTier: health.chatServiceTier ?? null, backgroundServiceTier: health.backgroundServiceTier ?? null,
+      singleTextMergeSeconds: health.singleTextMergeSeconds ?? null, mergeSeconds: health.mergeSeconds ?? null }, null, 2));
     return;
   }
   const entries = { login: 'bridge/login.mjs', start: 'bridge/bridge.mjs', digest: 'digest/run-digest.mjs', review: 'review/run-review.mjs' };

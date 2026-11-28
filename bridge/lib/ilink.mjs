@@ -6,7 +6,7 @@ export const FIXED_BASE = 'https://ilinkai.weixin.qq.com';
 export const CDN_BASE = 'https://novac2c.cdn.weixin.qq.com/c2c';
 const CHANNEL_VERSION = '2.4.10';
 const CLIENT_VERSION = String((2 << 16) | (4 << 8) | 10);
-const BOT_AGENT = 'DawnPersonalAgent/0.1';
+const BOT_AGENT = 'DawnPersonalAgent/0.2';
 
 export const STALE_TOKEN = -14;
 

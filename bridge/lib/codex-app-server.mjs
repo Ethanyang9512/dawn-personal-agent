@@ -15,13 +15,13 @@ export function computerAppRequest(params) {
   return { app, name: typeof display === 'string' ? display.replace(/[\r\n]/g, ' ').slice(0, 80) : app };
 }
 
-export function runCodexAppServer({ bin = 'codex', cwd, prompt, sessionId, model = null, effort = 'high', env,
+export function runCodexAppServer({ bin = 'codex', cwd, prompt, sessionId, model = null, effort = 'high', serviceTier = 'default', env,
   idleMs = 600000, maxMs = 3600000, onProgress, onSession, approvedComputerApps = [], onApproval, voiceWorkspace, writableRoots, images = [] }) {
   const voice = voiceInstructions(voiceWorkspace || cwd);
   const scope = writableRoots ? ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify(writableRoots)}`,
     '-c', 'sandbox_workspace_write.network_access=false', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
     '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true'] : [];
-  const launchedAt=performance.now(),timings={},mark=name=>{timings[name]=Math.round(performance.now()-launchedAt)};
+  const launchedAt=performance.now(),timings={launchedAtUnixMs:Date.now()},mark=name=>{timings[name]=Math.round(performance.now()-launchedAt)};
   const child = spawn(bin, ['app-server', ...scope], { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });child.once('spawn',()=>mark('processSpawnedMs'));
   const out = { sessionId: null, text: '', texts: [], isError: false, errorText: '', rateLimit: null, steps: 0, lastTool: null, timedOut: null, cancelled: false };
   const pending = new Map();
@@ -94,6 +94,7 @@ export function runCodexAppServer({ bin = 'codex', cwd, prompt, sessionId, model
       onProgress?.({ steps: out.steps, lastTool: out.lastTool, lastText: item.text });
     }
     if (message.method === 'turn/completed') {
+      mark('turnCompletedMs');
       completed = p.turn?.status === 'completed';
       if (!completed) { out.isError = true; out.errorText = p.turn?.error?.message || `Codex turn ${p.turn?.status}`; }
       // 所有结果已收到；关闭专用进程及其 MCP 子进程，避免后台悬挂。
@@ -107,6 +108,7 @@ export function runCodexAppServer({ bin = 'codex', cwd, prompt, sessionId, model
   const done = new Promise(resolve => {
     child.on('error', fail);
     child.on('close', code => {
+      mark('processClosedMs');
       closed = true; abort.abort();
       clearTimeout(idleTimer); clearTimeout(maxTimer); clearTimeout(killTimer);
       for (const callback of pending.values()) callback.reject(new Error('Codex app-server closed'));
@@ -120,13 +122,14 @@ export function runCodexAppServer({ bin = 'codex', cwd, prompt, sessionId, model
     await request('initialize', { clientInfo: { name: 'dawn', version: '1.0.0' }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true } });
     mark('initializedMs');
     send({ method: 'initialized', params: {} });
-    const params = { cwd, ...(model ? { model } : {}), ...(voice ? { developerInstructions: voice } : {}), approvalPolicy: { granular: { mcp_elicitations: true, rules: false, sandbox_approval: false, request_permissions: false, skill_approval: false } }, sandbox: 'workspace-write', config: { model_reasoning_effort: effort } };
+    const params = { cwd, serviceTier, ...(model ? { model } : {}), ...(voice ? { developerInstructions: voice } : {}), approvalPolicy: { granular: { mcp_elicitations: true, rules: false, sandbox_approval: false, request_permissions: false, skill_approval: false } }, sandbox: 'workspace-write', config: { model_reasoning_effort: effort } };
     const result = await request(sessionId ? 'thread/resume' : 'thread/start', { ...params, ...(sessionId ? { threadId: sessionId, excludeTurns: true } : {}) });
     out.sessionId = result.thread.id;
+    out.serviceTier = result.serviceTier;
     mark(sessionId?'threadResumedMs':'threadStartedMs');
     onSession?.(out.sessionId);
     mark('turnSubmittedMs');
-    try { await request('turn/start', { threadId: out.sessionId, ...(model ? { model } : {}), effort, input: [{ type: 'text', text: prompt }, ...images.map(file=>({type:'localImage',path:file}))] }); }
+    try { await request('turn/start', { threadId: out.sessionId, ...(model ? { model } : {}), effort, serviceTier, input: [{ type: 'text', text: prompt }, ...images.map(file=>({type:'localImage',path:file}))] }); }
     catch(error) { out.imageInputFailed=images.length>0;throw error; }
   })().catch(fail);
   return { pid: child.pid, done, cancel() { out.cancelled = true; stop(); } };

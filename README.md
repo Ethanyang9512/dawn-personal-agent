@@ -45,6 +45,8 @@ bin/dawn start
 - 默认数据根目录为 `~/.dawn-personal-agent`。`workspace/memory` 保存原始记录，SQLite 索引可以从记录重建。Dawn 在配置的 vault 内维护 `30_Resources/Dawn/`。Obsidian 无需一直打开。
 - 微信收发会连接腾讯，聊天及后台整理会把本次需要的内容交给所配置的 Codex 服务。原话、附件、运行日志及认证材料保存在本机数据目录。查看配置、备份和常驻运行说明。[运行手册](docs/operation.md)
 - 日报和周复盘都可先在本机生成。`bin/dawn digest` 和 `bin/dawn review` 生成文件，显式加 `--send` 才排入微信发送队列。定时提醒使用 UTC+8。长图渲染另需 Chromium 或 Chrome、Python 3 和 Pillow。
+- 新安装收到单条纯文字时等 0.35 秒，连发、引用和附件组合等 1 秒。微信聊天可单独启用 Fast，默认和后台均使用 Standard。已有实例的升级方式见[运行手册](docs/operation.md#聊天响应与升级)。
+- 有本地播客制作端时，可以接入微信点播。Dawn 发导读和 PDF，用户引用导读能取回同版原话或全文。操作者也可以为审核过的版本登记限时投递。[播客接口与配置](docs/podcasts.md)
 - `npm test` 运行离线测试，包含回环微信服务、模拟 Codex、陌生人过滤、重复消息、草稿版本冲突和提醒配置。测试不需要任何个人账号。
 
 ## 贡献与授权

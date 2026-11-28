@@ -4,6 +4,7 @@ import { memoryContext } from './memory.mjs';
 import { experienceReviewInput, reviewPrompt, validateExperienceReview } from './experience-review.mjs';
 import { writeTaskJson } from './task-protocol.mjs';
 import { latestUserEdit } from './task-feedback.mjs';
+import { runPodcastStep } from './podcast-host.mjs';
 
 export function taskPrompt({ task, step, attempt }) {
   if (task.context) {
@@ -40,6 +41,7 @@ ${JSON.stringify({ attemptId: attempt.id, inputRevision: attempt.inputRevision, 
 export function createTaskRunner(cfg, { workspace = cfg.workspace, env = process.env, onRuntimeWarnings } = {}) {
   const backend = backendOptions(cfg, { env });
   return context => {
+    if (context.task.podcast) return runPodcastStep(context, cfg);
     if (context.step.id === 'experience-review') {
       const input = experienceReviewInput(context.task), reviewer = backendOptions(cfg, { env, pipeline: true });
       const finish = result => {

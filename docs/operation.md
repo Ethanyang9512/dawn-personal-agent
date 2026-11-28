@@ -23,6 +23,14 @@
 
 运行端使用专属 Codex 目录及 workspace-write。聊天可以调用工作区工具。用于整理、日报与复盘的 exec 进程使用只读沙箱并关闭 shell，管线另检查模型工具调用与结果格式。操作系统账号决定进程能读取哪些文件；共享机器宜给 Dawn 分配独立系统用户。备份时先停桥，复制完整数据根目录和任何单独指定的 vault。备份内含原话和认证材料，应存入访问受限的本机位置。
 
+## 聊天响应与升级
+
+在配置文件中将 `chatServiceTier` 设为 `fast`，微信新对话和续聊会向 Codex 请求优先服务。默认值为 `standard`。持久任务、日报、复盘和后台整理使用 Standard。模型和推理强度仍由 `model` 和 `effort` 控制。
+
+新安装的 `singleTextMergeSeconds` 为 0.35。当等待队列中只有一条普通文字时使用这个窗口。下一条在窗口内到达，或消息带引用、附有文件时，桥用 `mergeSeconds` 合并，默认为 1 秒。单独到达的附件先等用户说明用途。
+
+从 v0.1.0 升级时，在原 checkout 执行 `git pull --ff-only` 和 `npm ci`，再按原方式重启桥。旧配置没有 `singleTextMergeSeconds` 时，单条文字沿用原来的 `mergeSeconds`。需要短窗口的实例可手动设置 0.35。用 `bin/dawn status` 查看最近一次启动使用的两个窗口和服务档位。
+
 ## 保持运行
 
 在终端运行 `bin/dawn start`，退出后桥会停止。希望系统登录后持续收消息时，可把同一条前台命令交给 macOS LaunchAgent 或 Linux systemd 用户服务。以下命令使用当前 checkout 和已初始化的实例来生成本机服务文件。

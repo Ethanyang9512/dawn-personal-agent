@@ -9,6 +9,7 @@ import { experienceView } from '../bridge/lib/task-experience.mjs';
 import { feedbackEntries } from '../bridge/lib/task-feedback.mjs';
 import { userArtifacts } from '../bridge/lib/task-delivery.mjs';
 import { opportunityDecision } from '../bridge/lib/opportunities.mjs';
+import { podcastCommand, podcastRecent } from '../bridge/lib/podcast-request.mjs';
 export { readTasks, submitTaskCommand };
 
 async function main(args) {
@@ -56,7 +57,12 @@ async function main(args) {
     return rest.includes('--history') ? { historical: true, current: view(task), history: task } : view(task);
   }
   let command;
-  if (action === 'experience') {
+  if (action === 'podcast') {
+    if (id === 'recent') return podcastRecent(state).slice(0, 24);
+    const messages = JSON.parse(process.env.DAWN_MEMORY_USER_MESSAGES || '[]');
+    if (rest.length > (id === 'lookup' ? 2 : id === 'list' ? 0 : 1)) throw taskError('PODCAST_REQUEST', '期名和查询词分别作为一个参数传入');
+    command = podcastCommand(id, rest[0], rest[1], messages.at(-1)?.id);
+  } else if (action === 'experience') {
     command = { action, experience: jsonArg(id) };
   } else if (action === 'feedback') {
     command = { action, taskId: id, feedback: jsonArg(rest[0]) };
@@ -76,7 +82,7 @@ async function main(args) {
     const change = jsonArg(rest[0]);
     command = { action, taskId: id, text: change.text, steps: change.steps };
   } else command = { action, taskId: id, ...(action === 'input' ? { text: rest.join(' ') } : {}), ...(action === 'wake' ? { key: rest.join(' ') } : {}) };
-  if (process.env.DAWN_TASK_ORIGIN) command.requestId = `req_${createHash('sha256').update(`${process.env.DAWN_TASK_ORIGIN}\n${JSON.stringify(command)}`).digest('hex')}`;
+  if (!command.requestId && process.env.DAWN_TASK_ORIGIN) command.requestId = `req_${createHash('sha256').update(`${process.env.DAWN_TASK_ORIGIN}\n${JSON.stringify(command)}`).digest('hex')}`;
   const request = submitTaskCommand(command, paths);
   // 桥在线时回传实际接收结果；离线时只报告已登记，不冒充已执行。
   for (let i = 0; i < 25; i++) {

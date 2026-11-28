@@ -29,12 +29,12 @@ export function runDurableChat({ directory, onProgress, onApproval, ...options }
     });
     child.stdin.on('error',()=>{});
     child.stdin.end(JSON.stringify(options));
+    child.once('exit', () => tick());
     child.on('error', () => {}); child.unref(); launchedAt = Date.now();
   };
-  if (!fs.existsSync(file('claim')) && !fs.existsSync(file('result'))) launch();
   let finish;
   const done = new Promise(resolve => { finish = resolve; });
-  const close = () => { clearInterval(timer); approvalAbort?.abort(); };
+  const close = () => { detached = true; clearInterval(timer); approvalAbort?.abort(); };
   const tick = () => {
     if (detached) return;
     try {
@@ -70,9 +70,10 @@ export function runDurableChat({ directory, onProgress, onApproval, ...options }
         errorText: `执行记录无法读取：${error.code || error.name}`, stderr: '' });
     }
   };
+  if (!fs.existsSync(file('claim')) && !fs.existsSync(file('result'))) launch();
   timer = setInterval(tick, 200); tick();
   return { done, directory,
     cancel() { writeDurableJson(file('cancel'), { at: Date.now() }); },
-    detach() { detached = true; close(); },
+    detach() { close(); },
   };
 }

@@ -7,9 +7,10 @@ import { validateSourceChange } from './task-context.mjs';
 import { validateTracking, validateProgress } from './opportunities.mjs';
 import { validateExperienceChange } from './task-experience.mjs';
 import { validateTaskFeedback } from './task-feedback.mjs';
+import { explicitPodcastSave, podcastCommand } from './podcast-request.mjs';
 
 export function taskError(code, message) { return Object.assign(new Error(message), { code }); }
-function withTaskSubmissionLock(file, fn) {
+export function withTaskSubmissionLock(file, fn) {
   const deadline = Date.now() + 1000;
   const delay = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
@@ -94,6 +95,14 @@ export function validateTask(value) {
 }
 export function submitTaskCommand(command, options = {}) {
   const paths = taskPaths(options);
+  if (command.action === 'podcast') {
+    const { op, selector, query, sourceId } = command.podcast || {};
+    const messages = options.userMessages ?? JSON.parse(process.env.DAWN_MEMORY_USER_MESSAGES || '[]');
+    const source = messages.find(m => m.id === sourceId);
+    if (!source) throw taskError('PODCAST_REQUEST', '播客办理需要本轮实际微信消息');
+    if (op === 'save' && !explicitPodcastSave(source.text)) throw taskError('PODCAST_REQUEST', '收藏需要本轮微信中的明确委托');
+    command = podcastCommand(op, selector, query, sourceId);
+  }
   // 旧 input 口令也接入同一机会记录，避免绕过来源、时序和进展去重。
   // 先读尚未消费的登记，再读状态，覆盖停机期间 track → input 的顺序。
   const trackedInput = command.action === 'input' && (readTaskJson(paths.controlPath, { requests: [] }).requests
@@ -105,7 +114,7 @@ export function submitTaskCommand(command, options = {}) {
       changes: { preparation: command.text } } };
     options = { ...options, userMessages: messages };
   }
-  if (!['create', 'prepare', 'track', 'progress', 'source', 'experience', 'feedback', 'notify', 'input', 'plan', 'pause', 'resume', 'cancel', 'wake'].includes(command.action)) throw taskError('INVALID_TASK_COMMAND', '未知任务命令');
+  if (!['create', 'podcast', 'prepare', 'track', 'progress', 'source', 'experience', 'feedback', 'notify', 'input', 'plan', 'pause', 'resume', 'cancel', 'wake'].includes(command.action)) throw taskError('INVALID_TASK_COMMAND', '未知任务命令');
   const experience = command.action === 'experience' ? validateExperienceChange(command.experience, options) : null;
   const feedback = command.action === 'feedback' ? validateTaskFeedback(command.feedback, options) : null;
   const source = command.action === 'source' ? validateSourceChange(command.source, options) : null;
@@ -130,6 +139,7 @@ export function submitTaskCommand(command, options = {}) {
     if (feedback) request.feedback = feedback;
     if (tracking) request.tracking = tracking;
     if (progress) request.progress = progress;
+    if (command.action === 'podcast') request.podcast = command.podcast;
     if (command.action === 'plan') request.steps = command.steps;
     control.requests.push(request);
     writeTaskJson(paths.controlPath, control);

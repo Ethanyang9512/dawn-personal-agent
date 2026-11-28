@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { writeDurableJson } from './lib/durable-json.mjs';
 import { runDurableChat, answerChatApproval } from './lib/durable-chat.mjs';
@@ -20,6 +20,8 @@ import { prepareProactiveItems, proactiveRecord, updateProactiveReceipt } from '
 import { createTaskRuntime } from './lib/tasks.mjs';
 import { createTaskRunner } from './lib/task-runner.mjs';
 import { submitTaskCommand } from './lib/task-protocol.mjs';
+import { podcastCommand, podcastIntent } from './lib/podcast-request.mjs';
+import { currentPodcastGrant, pairedPodcastRecipient, podcastProject, readyPodcastSlot } from './lib/podcast-slot.mjs';
 import { currentTaskView } from './lib/task-context.mjs';
 import { userArtifacts } from './lib/task-delivery.mjs';
 import { reduceTaskDelivery } from './lib/task-delivery-receipt.mjs';
@@ -97,6 +99,14 @@ const DEFAULTS = {
   test: {},
 };
 const cfg = { ...DEFAULTS, ...readJson(P.config, {}) };
+const podcastsEnabled = cfg.podcastProjectRoot != null;
+if (cfg.singleTextMergeSeconds != null && (!Number.isFinite(cfg.singleTextMergeSeconds) || cfg.singleTextMergeSeconds < 0)) {
+  throw new Error('singleTextMergeSeconds must be a non-negative number.');
+}
+if (cfg.chatServiceTier != null && !['standard', 'fast'].includes(cfg.chatServiceTier)) {
+  throw new Error('chatServiceTier must be standard or fast.');
+}
+const singleTextMergeSeconds = Math.min(cfg.mergeSeconds, cfg.singleTextMergeSeconds ?? cfg.mergeSeconds);
 
 // ---------------- 日志 ----------------
 fs.mkdirSync(path.dirname(P.log), { recursive: true, mode: 0o700 });
@@ -148,7 +158,9 @@ function save() {
   }});
   if(result.attempts>1){delete health.persistenceError;writeHealth(true);}
 }
-const health = { pid: process.pid, startedAt: Date.now(), backend: cfg.backend, model: cfg.model, effort: cfg.effort, mergeSeconds: cfg.mergeSeconds, ackAfterSeconds: cfg.ackAfterSeconds, configHash:createHash('sha256').update(JSON.stringify(cfg)).digest('hex') };
+const health = { pid: process.pid, startedAt: Date.now(), backend: cfg.backend, model: cfg.model, effort: cfg.effort,
+  chatServiceTier: cfg.chatServiceTier ?? 'standard', backgroundServiceTier: 'standard', singleTextMergeSeconds,
+  mergeSeconds: cfg.mergeSeconds, ackAfterSeconds: cfg.ackAfterSeconds, configHash:createHash('sha256').update(JSON.stringify(cfg)).digest('hex') };
 let lastHealthWrite = 0;
 function writeHealth(force = false) {
   const now = Date.now();
@@ -239,6 +251,7 @@ let firstFailAt = 0;
 let staleRetried = false;
 let automationRuntime = null;
 let taskRuntime = null;
+let catalogWarmup = null;
 let inboxReady = false;
 const TASK_PATHS = {
   statePath: cfg.taskStatePath || path.join(cfg.workspace, 'state', 'tasks.json'),
@@ -510,6 +523,7 @@ function quickText(m) {
 async function parseInbound(m) {
   const texts = [];
   const notes = [], references = [], attachments = [];
+  let podcastReference;
   let voiceNoText = false;
   let unknown = false;
   for (const it of m.item_list || []) {
@@ -521,11 +535,12 @@ async function parseInbound(m) {
     if (it.ref_msg) {
       const sent = cfg.conversationMemory ? resolveProactiveReference(it.ref_msg, CONVERSATION_PATHS) : null;
       if (sent) references.push(sent.id);
+      if (sent?.source.type === 'task' && taskRuntime?.snapshot().tasks[sent.source.taskId]?.podcast) podcastReference = sent.source.taskId;
       const q = sent ? `Dawn主动发出的原消息：${sent.text}` : [it.ref_msg.title, itemBody(it.ref_msg.message_item)].filter(Boolean).join(' | ').slice(0, 500);
       notes.unshift(q ? `（这条引用了一条消息：${q}）` : '（这条引用了一条消息，内容没拿到）');
     }
   }
-  return { text: texts.join('\n'), notes, references, attachments, voiceNoText, unknown };
+  return { text: texts.join('\n'), notes, references, attachments, voiceNoText, unknown, ...(podcastReference ? { podcastReference } : {}) };
 }
 
 // ---------------- 口令 ----------------
@@ -720,6 +735,21 @@ async function handle(u, m) {
     text: [parsed.text,...parsed.notes.filter(n=>!n.includes('Dawn主动发出的原消息：'))].filter(Boolean).join('\n\n') || '（用户引用了一条消息）',replyTo:parsed.references || [],
     factsRevision: capturedMemory.factsRevision, factVersions: Object.fromEntries(capturedMemory.records.filter(r=>r.status==='active').map(r=>[r.id,r.revision])) }, CONVERSATION_PATHS); }
   conversationDirty = true;
+  if (podcastsEnabled && taskRuntime && !parsed.attachments.length && !waitingAttachments(u).length && !pendingStart[u]) {
+    const intent = podcastIntent(parsed.text, parsed.podcastReference);
+    if (intent) {
+      try {
+        const request = submitTaskCommand(podcastCommand(intent.op, intent.selector, intent.query, entry.id), {
+          ...TASK_PATHS, userMessages: [{ id: entry.id, text: parsed.text }],
+        });
+        taskRuntime.sync();
+        const receipt = taskRuntime.snapshot().receipts[request.requestId];
+        const received = { produce: '已接下这期短读。做好后发你导读和 PDF。', full: '我去取这版全文。',
+          lookup: '我去同版音轨里找这段原话。', save: '我去收藏这版短读。', list: '我去取节目目录。' };
+        return replyAndLate(u, receipt.status === 'accepted' ? received[intent.op] : receipt.message, { front: true });
+      } catch (error) { return replyAndLate(u, error.message, { front: true }); }
+    }
+  }
   const prompt = entry.prompt || { text, userText: parsed.text, at, id: entry.id, receivedAt: entry.receivedAt, imageAt: entry.receivedAt, attachments: parsed.attachments || [] };
   const onlyAttachment=!parsed.text.trim() && prompt.attachments.length;
   if(onlyAttachment && !pendingStart[u] && !prompt.attachments.some(a=>a.path)){
@@ -747,12 +777,18 @@ async function handle(u, m) {
   }
   // 微信里常把一句话拆成几条连发：等几秒，合并成一次
   const ps = (pendingStart[u] ||= { prompts: [], firstAt: Date.now() });
+  entry.mergeQueuedAt = Date.now();
   ps.prompts.push(...additions);
   syncWaiting(u);
   clearTimeout(ps.timer);
-  const wait = Math.max(0, Math.min(cfg.mergeSeconds * 1000, ps.firstAt + 10000 - Date.now()));
+  const item = m.item_list?.[0];
+  const singleText = ps.prompts.length === 1 && m.item_list?.length === 1 && Number(item.type) === 1 && !item.ref_msg;
+  const windowSeconds = singleText ? singleTextMergeSeconds : cfg.mergeSeconds;
+  const wait = Math.max(0, Math.min(windowSeconds * 1000, ps.firstAt + 10000 - Date.now()));
   const timer = setTimeout(() => inboundDrained(u).then(() => {
     if(stopping || pendingStart[u]!==ps || ps.timer!==timer)return;
+    const releasedAt = Date.now();
+    for (const p of ps.prompts) if (state.inbox[p.id]) state.inbox[p.id].mergeReleasedAt = releasedAt;
     delete pendingStart[u];
     startJob(u, ps.prompts).catch((e) => log(`job error: ${e.stack || e.message}`));
   }), wait);
@@ -760,6 +796,17 @@ async function handle(u, m) {
 }
 
 // ---------------- 跑后端（Codex） ----------------
+function warmChatModelCatalog() {
+  if (cfg.chatServiceTier !== 'fast' || !cfg.codexHome || jobs[owner] || catalogWarmup) return;
+  const { bin, env } = backendOptions(cfg);
+  const child = spawn(bin, ['debug', 'models'], {
+    cwd: path.join(cfg.workspace, 'work'), env, stdio: 'ignore', timeout: 8000,
+  });
+  catalogWarmup = child;
+  child.on('error', error => log(`模型目录预读失败 ${error.code || 'error'}`));
+  child.once('close', () => { if (catalogWarmup === child) catalogWarmup = null; });
+}
+
 function backendName() { return 'Codex'; }
 
 function isQuotaLimited(res) {
@@ -931,6 +978,7 @@ async function startJob(u, prompts, recovered = null) {
     return startJob(u, state.jobs[u].prompts, state.jobs[u]);
   }
   if(!recovered && queue[u]?.length)prompts=[...queue[u].splice(0),...prompts];
+  catalogWarmup?.kill();
   syncWaiting(u);
   const user = state.users[u];
   let sid = user.sid || null;
@@ -992,13 +1040,14 @@ async function startJob(u, prompts, recovered = null) {
       writeDurableJson(path.join(directory, 'cancel.json'), { at: Date.now() });
       if (!fs.existsSync(path.join(directory, 'request.json'))) return Promise.resolve({ text: '', texts: [], cancelled: true, steps: 0 });
     }
-    const options = backendOptions(cfg);
+    const options = backendOptions(cfg, { foreground: true });
     job.run = runDurableChat({
       directory,
       ...options, cwd: executionCwd,
       writableRoots: [path.join(cfg.workspace, 'memory'), path.join(cfg.workspace, 'state'), path.join(cfg.workspace, '发出'),
         ...(cfg.obsidianVault ? [path.join(cfg.obsidianVault, '30_Resources', 'Dawn')] : [])], prompt:prompt+imageNotes(record.prompts||[],record.images||[]), sessionId: s, images: record.images || [],
-      env: { ...options.env, DAWN_WORKSPACE: cfg.workspace, DAWN_TASKS_STATE: TASK_PATHS.statePath, DAWN_TASKS_CONTROL: TASK_PATHS.controlPath, DAWN_TASKS_ARTIFACTS: TASK_PATHS.artifactRoot,
+      env: { ...options.env, DAWN_WORKSPACE: cfg.workspace, DAWN_PODCAST_ENABLED: podcastsEnabled ? '1' : '0',
+        DAWN_TASKS_STATE: TASK_PATHS.statePath, DAWN_TASKS_CONTROL: TASK_PATHS.controlPath, DAWN_TASKS_ARTIFACTS: TASK_PATHS.artifactRoot,
         DAWN_AUTOMATIONS_CONFIG: AUTOMATION_PATHS.config, DAWN_AUTOMATIONS_STATE: AUTOMATION_PATHS.state, DAWN_AUTOMATIONS_CONTROL: AUTOMATION_PATHS.control,
         DAWN_PROJECT_SOURCES_PATH: path.join(cfg.workspace, 'memory', 'project-sources.json'), DAWN_SELF_STATUS_PATH: cfg.selfStatusPath || path.join(cfg.workspace, 'state', 'self-status.json'),
         DAWN_TASK_ORIGIN: JSON.stringify(prompts.map(p => p.id || `${p.at}:${p.text}`)),
@@ -1468,6 +1517,20 @@ function proactiveDailyLeft() {
   return Math.max(0, cfg.proactivePerDay - used);
 }
 
+function podcastRecipient() {
+  return pairedPodcastRecipient(account);
+}
+function slotHold(u, slot, remaining) {
+  if (!u || u !== owner || slot.recipient !== podcastRecipient()) return 'owner_unavailable';
+  if (Date.now() >= slot.expiresAt) return 'slot_expired';
+  const user = state.users[u];
+  if (!user?.ctx || !user.inAt || Date.now() - user.inAt > cfg.proactiveWindowHours * 3600e3) return 'proactive_window';
+  if (isQuietNow()) return 'quiet';
+  if (proactiveDailyLeft() < remaining) return 'daily_budget';
+  if (cfg.replyLimitPerMessage - (user.sent || 0) < remaining) return 'reply_budget';
+  return null;
+}
+
 function countProactiveDelivery(item) {
   if (item.proactive?.late || !usesProactiveDailyBudget(item)) return;
   const today = bjDay(Date.now());
@@ -1504,11 +1567,12 @@ async function doFlush(u) {
     const obsoleteReceipt=q.find(x=>x.attachmentReceipt&&!receiptCurrent(u,x.attachmentReceipt));
     if(obsoleteReceipt){replaceItem(u,obsoleteReceipt);continue;}
     if (left <= 0) {
-      const proactiveItems = q.filter((x) => x.proactive && !x.ephemeral);
+      if (q.every(x => x.podcastSlot)) return;
+      const proactiveItems = q.filter((x) => x.proactive && !x.ephemeral && !x.podcastSlot);
       if (proactiveItems.length) { // 名额满时主动内容不占位，合并到下次对话末尾
         for (const item of proactiveItems) markAutomationDelivery(item, 'deferred_window', { reason: 'reply_budget' });
         (user.staleProactive ||= []).push(...proactiveItems);
-        state.outbox[u] = q.filter((x) => !x.proactive || x.ephemeral);
+        state.outbox[u] = q.filter((x) => !x.proactive || x.ephemeral || x.podcastSlot);
         save();
       }
       log(`本条入站的回复额度用完，还有 ${q.length} 条等用户发消息`);
@@ -1540,6 +1604,7 @@ async function doFlush(u) {
     const busy = jobs[u] || pendingStart[u];
     const flushAt = Date.now();
     const blocked = (candidate) => {
+      if (candidate.podcastSlot && slotHold(u, candidate.podcastSlot, q.filter(x => x.taskEventId === candidate.taskEventId).length)) return true;
       if(candidate.proactive && q.some(x=>x.attachmentFailure))return true;
       if (candidate.notBefore && flushAt < candidate.notBefore) return true;
       if (quiet && followsQuiet(candidate)) return true;
@@ -1629,6 +1694,7 @@ async function doFlush(u) {
           markAutomationDelivery(head, 'withdrawn', { reason: 'cancelled_before_send' });
           replaceItem(u, head); continue;
         }
+        if (head.podcastSlot && slotHold(u, head.podcastSlot, 1)) { automationSends.delete(head); return; }
         markAutomationDelivery(head, 'queued', { clientId: item.clientId });
         r = await il.sendItem(user.raw, user.ctx, wx, item.runId, item.clientId);
         taskRuntime?.sync();
@@ -1641,7 +1707,8 @@ async function doFlush(u) {
           head.netFails = (head.netFails || 0) + 1; retryLater(u, head, backoff(head.netFails)); return;
         }
         markAutomationDelivery(head, 'failed', { lastError: 'upload_failed' });
-        if (head.fallbackText) replaceItem(u, head, ...chunkText(head.fallbackText, cfg.chunkChars).map((t) => ({ kind: 'text', text: t, runId: head.runId, clientId: newClientId() })));
+        if (head.podcastSlot) replaceItem(u, head);
+        else if (head.fallbackText) replaceItem(u, head, ...chunkText(head.fallbackText, cfg.chunkChars).map((t) => ({ kind: 'text', text: t, runId: head.runId, clientId: newClientId() })));
         else replaceItem(u, head, noteItem(head, `（文件没发出去：${e.message.slice(0, 80)}。在电脑上：${head.path}）`, 1));
         continue;
       } finally { automationSends.delete(head); }
@@ -1677,7 +1744,7 @@ async function doFlush(u) {
       } else user.suspectRun = 0;
       if (noteOnly) { delete head.tailClientId; save(); return; }
       if (r.ok && head.proactive) { head.acceptedReceipt = { at: new Date().toISOString(), messageId: r.messageId, clientId: head.clientId }; save(); recordProactiveReceipt(head); }
-      markAutomationDelivery(head, r.status, { messageId: r.messageId, clientId: head.clientId });
+      markAutomationDelivery(head, r.status, { messageId: r.messageId, clientId: head.clientId, ...(head.podcastSlot && head.acceptedReceipt ? { at: head.acceptedReceipt.at } : {}) });
       if (r.status === 'suspect-dropped' && !cancelledDuringSend && deferHighPriorityAutomation(u, head)) continue;
       replaceItem(u, head);
       continue;
@@ -1738,7 +1805,7 @@ async function doFlush(u) {
         if (head.noteLevel === 1) { replaceItem(u, head, { ...noteItem(head, fixedNote(head), 2), wasFile: head.wasFile }); continue; }
         if (head.taskEventId) {
           markAutomationDelivery(head, 'failed', { lastError: 'prepare-failed' });
-          replaceItem(u, head, ...parkItems(head));
+          replaceItem(u, head, ...(head.podcastSlot ? [] : parkItems(head)));
         } else if (head.kind === 'text' && [...head.text].length > 300 && !head.halved) {
           const half = Math.ceil([...head.text].length / 2) + 20;
           const parts = chunkText(head.text, half).map((t) => ({ kind: 'text', text: t, runId: head.runId, clientId: newClientId(), halved: true }));
@@ -1780,7 +1847,7 @@ async function doFlush(u) {
       log('发送 3 次被拒，存到电脑上');
       markAutomationDelivery(head, 'failed', { lastError: r.status });
       if (deferHighPriorityAutomation(u, head)) continue;
-      if (deliveryEventIds(head).length || head.noteLevel) replaceItem(u, head); else replaceItem(u, head, ...parkItems(head));
+      if (deliveryEventIds(head).length || head.noteLevel || head.podcastSlot) replaceItem(u, head); else replaceItem(u, head, ...parkItems(head));
       continue;
     }
     markAutomationDelivery(head, 'retrying', { lastError: r.status });
@@ -1865,10 +1932,10 @@ async function collectProactiveSummary(u) {
   taskRuntime?.sync();
   const user = state.users[u];
   const quiet = isQuietNow();
-  const pending = (state.outbox[u] || []).filter((x) => x.proactive && !x.ephemeral && !x.deferredQuiet);
+  const pending = (state.outbox[u] || []).filter((x) => x.proactive && !x.podcastSlot && !x.ephemeral && !x.deferredQuiet);
   const stale = (user.staleProactive || []).filter((x) => !x.deferredQuiet || !quiet);
   if (!pending.length && !stale.length) return [];
-  state.outbox[u] = (state.outbox[u] || []).filter((x) => !x.proactive || x.ephemeral || x.deferredQuiet);
+  state.outbox[u] = (state.outbox[u] || []).filter((x) => !x.proactive || x.podcastSlot || x.ephemeral || x.deferredQuiet);
   user.staleProactive = (user.staleProactive || []).filter((x) => x.deferredQuiet && quiet);
   const all = [...stale, ...pending];
   const automation = all.filter((item) => deliveryEventIds(item).length);
@@ -1914,8 +1981,14 @@ function withdrawTaskNotifications(ids) {
   let changed = false;
   const keep = item => {
     if (item.acceptedReceipt || !ids.has(item.taskEventId)) return true;
+    if (item.podcastSlot && !taskRuntime) { inFlight.add(item.taskEventId); return true; } // Initial recovery precedes assignment of the runtime that records each part.
     if (item.acceptedReceipt || automationSends.has(item)) { inFlight.add(item.taskEventId); return true; }
-    if (taskRuntime?.event(item.taskEventId)?.withdrawRequestedAt) markAutomationDelivery(item, 'withdrawn', { reason: 'cancelled' });
+    const event = taskRuntime?.event(item.taskEventId);
+    if (event?.withdrawRequestedAt) {
+      const part = event.delivery.parts?.[item.taskPartIndex];
+      const uncertain = item.podcastSlot && (part?.requestPending || part?.lastError === 'network');
+      markAutomationDelivery(item, uncertain ? 'unknown' : 'withdrawn', { reason: event.withdrawReason || 'cancelled' });
+    }
     changed = true; return false;
   };
   for (const u of Object.keys(state.outbox)) state.outbox[u] = state.outbox[u].filter(keep);
@@ -1925,6 +1998,14 @@ function withdrawTaskNotifications(ids) {
 }
 async function emitTaskNotification(event) {
   if (event.withdrawRequestedAt) return { status: 'withdrawn' };
+  const task = taskRuntime?.snapshot().tasks[event.taskId], slot = task?.podcast?.slot;
+  if (slot) {
+    const reason = slotHold(owner, slot, 2 - (event.delivery.acceptedParts || 0));
+    if (reason) {
+      if (event.delivery.reason !== reason) taskRuntime.markDelivery(event.id, 'pending', { reason });
+      return;
+    }
+  }
   if (!owner || !state.users[owner]?.ctx) return { status: 'pending' };
   const existing = () => [...Object.values(state.outbox).flat(), ...Object.values(state.users).flatMap(u => u.staleProactive || [])]
     .some(item => item.taskEventId === event.id);
@@ -1935,7 +2016,6 @@ async function emitTaskNotification(event) {
     if (existing()) return { status: 'queued' };
     const resolved = file => { try { return fs.realpathSync(file); } catch { return path.resolve(file); } };
     const present = new Set(items.filter(item => item.kind === 'file').map(item => resolved(item.path)));
-    const task = taskRuntime?.snapshot().tasks[event.taskId];
     const expectedArtifacts = event.kind === 'completed' && task ? userArtifacts(task) : [];
     const expectedHashes = new Map(expectedArtifacts.map(artifact => [resolved(artifact.path), artifact.sha256]));
     const missing = expectedArtifacts.filter(artifact => {
@@ -1947,13 +2027,18 @@ async function emitTaskNotification(event) {
     const changed = missing.filter(artifact => present.has(resolved(artifact.path)));
     if (changed.length) deliverable.push({ kind: 'text', text: `（有文件没发：${changed.map(artifact => artifact.name).join('、')} 的内容已变化，需核对后交付）` });
     const partCount = deliverable.length + missing.length;
+    if (slot && (missing.length || partCount !== 2 || deliverable[0]?.kind !== 'text' || deliverable[1]?.kind !== 'file')) {
+      taskRuntime.markDelivery(event.id, 'withdrawn', { reason: 'artifact_unavailable' }); return;
+    }
     (state.outbox[owner] ||= []).push(...deliverable.map((item, index) => ({
       ...item, taskEventId: event.id, taskPartIndex: index, taskPartCount: partCount,
+      ...(slot ? { podcastSlot: { expiresAt: slot.expiresAt, recipient: slot.recipient } } : {}),
       ...(item.kind === 'file' && expectedHashes.has(resolved(item.path)) ? { taskArtifactSha256: expectedHashes.get(resolved(item.path)) } : {}),
       clientId: `dawn-${event.id}${index ? `-${index}` : ''}`,
       proactive: { type: 'task', id: event.taskId, key: event.id, at: Date.parse(event.createdAt), text: event.text, deliveryPolicy: { quiet: 'follow' } },
     })).filter(item => current.delivery.parts?.[item.taskPartIndex]?.status !== 'wechat_accepted'));
     save();
+    if (task?.podcast) taskRuntime.markDelivery(event.id, 'queued', slot ? { reason: null } : {});
     for (const [offset, artifact] of missing.entries()) {
       const index = deliverable.length + offset;
       markAutomationDelivery({ taskEventId: event.id, taskPartIndex: index, taskPartCount: partCount, clientId: `dawn-${event.id}-${index}` },
@@ -1966,6 +2051,17 @@ async function emitTaskNotification(event) {
 function startTasks() {
   if (cfg.persistentTasks === false) return;
   taskRuntime = createTaskRuntime({
+    podcastEnabled: podcastsEnabled,
+    podcastGrant: () => podcastsEnabled && currentPodcastGrant(HOME, Date.now()), podcastRecipient,
+    podcastApproval(slot) {
+      if (!podcastsEnabled) return false;
+      try {
+        const grant = currentPodcastGrant(HOME, Date.now());
+        return grant?.slot === slot.slot && grant.episode === slot.episode && grant.version === slot.version &&
+          grant.recipient === slot.recipient && grant.pdfSha256 === slot.pdfSha256 &&
+          readyPodcastSlot(podcastProject(cfg), slot.slot, slot.episode, slot.version) === grant.pdfSha256;
+      } catch { return false; }
+    },
     ...TASK_PATHS, contextEnabled: true, experienceEnabled: true, memoryRecords: () => cfg.memoryInject === false ? [] : memoryContext(MEMORY_PATHS).records,
     runStep: createTaskRunner(cfg, { onRuntimeWarnings: issues => alert('codex-runtime', `Dawn 后台工具自检：${issues.join('；')}`) }),
     contextRevision: () => cfg.memoryInject === false ? 'disabled' : memoryContext(MEMORY_PATHS).revision,
@@ -2230,6 +2326,7 @@ function recoverInbox() {
 async function shutdown(sig, code = 0) {
   if (stopping) return;
   stopping = true;
+  catalogWarmup?.kill();
   conversationCuration?.cancel();
   log(`收到 ${sig}，退出`);
   for (const j of Object.values(jobs)) {
@@ -2298,6 +2395,7 @@ async function main() {
       if (health.needRelogin) { await sleep(5000); continue; } // 等新的扫码凭证
       if (!inboxReady) {
         recoverInbox(); inboxReady = true;
+        warmChatModelCatalog();
         for (const u of Object.keys(state.outbox)) flushOutbox(u);
         checkMemoryMaintenance();
         checkConversationMaintenance();
