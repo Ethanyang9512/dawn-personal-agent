@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0 · 2026-12-12
+
+- Send `我的进展` for a model-free overview. Tasks waiting for your reply come first. Report receipts are checked against the current artifacts. A successful WeChat handoff cannot establish whether anyone read the message.
+- Recall can match a paraphrased question against a single user message. It distinguishes assistant suggestions from user statements and can locate an earlier export by topic, file type and position within one reply.
+- With the optional podcast provider enabled, `播客进度` shows scheduled guide and PDF receipts. A standalone `取播客 202` requests the reviewed original, keeps separate receipts and respects the paired account, quiet hours and delivery budget. Weekly reviews flag unresolved gaps.
+- The bridge rechecks task withdrawals after a file upload and preserves WeChat acknowledgements during concurrent task updates. Existing data directories and provider commands are unchanged. [Upgrade notes](docs/operation.md#聊天响应与升级)
+
 ## v0.2.0 · 2026-11-28
 
 - New installations use a 0.35-second collection window for a lone text message. Bursts, replies with a quote and attachment groups use the normal merge window. Workers signal as soon as a durable result is ready.

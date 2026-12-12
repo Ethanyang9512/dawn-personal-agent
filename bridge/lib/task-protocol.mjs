@@ -7,7 +7,7 @@ import { validateSourceChange } from './task-context.mjs';
 import { validateTracking, validateProgress } from './opportunities.mjs';
 import { validateExperienceChange } from './task-experience.mjs';
 import { validateTaskFeedback } from './task-feedback.mjs';
-import { explicitPodcastSave, podcastCommand } from './podcast-request.mjs';
+import { explicitPodcastSave, podcastCommand, podcastIntent } from './podcast-request.mjs';
 
 export function taskError(code, message) { return Object.assign(new Error(message), { code }); }
 export function withTaskSubmissionLock(file, fn) {
@@ -100,6 +100,12 @@ export function submitTaskCommand(command, options = {}) {
     const messages = options.userMessages ?? JSON.parse(process.env.DAWN_MEMORY_USER_MESSAGES || '[]');
     const source = messages.find(m => m.id === sourceId);
     if (!source) throw taskError('PODCAST_REQUEST', '播客办理需要本轮实际微信消息');
+    if (op === 'pickup') {
+      const intent = podcastIntent(source.text || '');
+      // Only the bridge sees the original item count, attachment and quote flags.
+      if (!options.userMessages || messages.length !== 1 || intent?.op !== op || intent.selector !== selector)
+        throw taskError('PODCAST_REQUEST', '请在微信单独发一条「取播客 期号」领取原版');
+    }
     if (op === 'save' && !explicitPodcastSave(source.text)) throw taskError('PODCAST_REQUEST', '收藏需要本轮微信中的明确委托');
     command = podcastCommand(op, selector, query, sourceId);
   }

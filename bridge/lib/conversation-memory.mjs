@@ -276,24 +276,85 @@ export function conversationFactFilters(options, now = Date.now(), skipped) {
   for(const f of targets)if(f.status!=='active'&&f.source?.kind==='user')replaced.add('wechat:'+f.source.reference);
   for(const f of targets)if(f.status==='active'&&f.source?.kind==='user')replaced.delete('wechat:'+f.source.reference);
   const replacedIds=new Set([...replaced].map(hash));
-  const valid = r => {
+  const eligible = (r, locatorOnly) => {
     if(replaced.has(r.source.key)||r.replyTo?.some(id=>replacedIds.has(id)))return false;
     if(!validRecent(r))return false;
     if(facts.some(f=>f.status==='expired' && f.source?.kind==='user' && f.source.reference===r.source.id))return false;
     if (r.factVersions && options.records) {
-      if (Object.entries(r.factVersions).some(([id,v]) => { const f=versions.get(id); return (f?.revision !== v || f?.status !== 'active') && !(r.role==='user' && f?.status!=='expired' && f?.source?.kind==='user' && f.source.reference===r.source.id); })) return false;
+      for (const [id,v] of Object.entries(r.factVersions)) {
+        const f=versions.get(id);
+        if (f?.revision===v && f.status==='active') continue;
+        if (r.role==='user' && f?.status!=='expired' && f?.source?.kind==='user' && f.source.reference===r.source.id) continue;
+        if (!locatorOnly || f?.status!=='active' || !(v<f.revision) || Date.parse(f.expiresAt)<=now) return false;
+        const prior=history.find(h=>h.id===id && h.revision===v);
+        if (!prior || tokens([prior.subject,prior.value,f.subject,f.value].join(' ')).some(t=>r.text.toLowerCase().includes(t))) return false;
+      }
     } else if (options.factsRevision && r.factsRevision && r.factsRevision !== options.factsRevision) return false;
     return !facts.some(f => f.source?.kind === 'user' && Date.parse(f.source.at) > Date.parse(r.at)
       && [...(f.subject || '').matchAll(/(?=([\p{Script=Han}]{3}))|\b([a-z][a-z0-9_.-]{3,})\b/giu)].some(m=>r.text.toLowerCase().includes((m[1]||m[2]).toLowerCase())));
   };
-  return { valid, validRecent, redactRecent };
+  // A changed profile never licenses an old quotation. For an explicit lookup we can
+  // still point at a dated, unrelated question without adding its body or answer.
+  const locatable = r => r.role==='user' && r.source.kind==='wechat' && r.factVersions &&
+    eligible(r,true) && !redactRecent(r).redacted;
+  return { valid:r=>eligible(r,false), locatable, validRecent, redactRecent };
 }
+
+function personalMatch(q, candidates, reference, normalize) {
+  if (!reference && !/^我在/.test(q.lookup)) return [];
+  const words=q.words.map(w=>w.text).filter(w=>!['我在','觉得','想去','说的','聊过','那次','记得'].includes(w)
+    && !(w==='次' && q.lookup.includes('那次'))
+    && !(q.lookup.includes('我要去') && ['我要','去'].includes(w)));
+  if (words.length<2 || /\d|并不|没有|不想|别再/.test(q.lookup)) return [];
+  if (words.some(w=>w.length<2)) {
+    const exact=words.join('');
+    if (exact.length<3 || !q.lookup.includes(exact)) return [];
+    words.splice(0,words.length,exact);
+  }
+  const canonical=s=>normalize(s).replaceAll('旅行','旅游');
+  const exact=candidates.filter(r=>r.role==='user' && r.source.kind==='wechat' &&
+    words.every(w=>canonical(r.text).includes(canonical(w))));
+  return exact.length===1 ? exact : [];
+}
+
+// Revisions refer to a previous output, not every conversation mentioning "PDF".
+// A file marker describes the assistant's intent. Inspect the original before use.
+function previousDraft(input, answers, root, segmenter, valid, omitted) {
+  const q=(input.query || '').normalize('NFKC').toLowerCase();
+  if (!/改|调|换|缩小|放大|重做|重发|再发|重新发|更新|接着|继续|只动/.test(q)) return null;
+  const match=/(?:上次|之前|上一版|那一版|刚才|上(?=一[张份组])|(?=那[张份组]))(?:你(?:做|画|发)(?:给我)?)?的?(?:那|一)?([张份组]?)([^\n，,。？！!?]{0,24}?)(图片|长图|图|pdf|简历|文件|表格)/.exec(q);
+  if (!match) return null;
+  if (input.hasAttachments || /(?:我(?:刚刚?|刚才|之前|上次)?|刚刚?)(?:发|上传|传)(?:给你|过来|的|你)/.test(q)) return [];
+  const [,unit,subject,kind]=match;
+  // Match subjects before the demonstrative as well, e.g. “木刻那张封面图”.
+  const prefix=q.slice(0,match.index).trim().replace(/^(?:请|帮我|能不能|你|还记得|接着|继续|改一下|调整一下|改|把|将|\s)+/,'');
+  const ext=kind==='pdf'?/\.pdf$/i:kind.includes('图')?/\.(png|jpe?g|webp|gif|svg)$/i:
+    kind==='简历'?/(?:简历|resume|\bcv\b).*\.(docx?|pdf)$/i:kind==='表格'?/\.(xlsx?|csv)$/i:/\.[a-z0-9]{1,8}$/i;
+  const words=[...segmenter.segment(prefix+' '+subject)].filter(w=>w.isWordLike && w.segment!=='的').map(w=>w.segment);
+  for (const r of answers) {
+    const files=[...r.text.matchAll(/\[\[发送文件[:：]\s*([^\]\r\n]+)\]\]/g)].map(m=>m[1].trim())
+      .filter(file=>path.resolve(file)===file && file.startsWith(root+path.sep) && ext.test(path.basename(file)) &&
+        words.every(w=>file.slice(root.length).normalize('NFKC').toLowerCase().includes(w)));
+    if (!files.length || (unit==='组' && files.length<2)) continue;
+    if (omitted(r) || !valid(r)) return [];
+    const after=q.slice(match.index+match[0].length).replace(/^[的里中，, ]+/,'');
+    const ordinal=after.match(/^第\s*([一二三四五六七八九十]|\d+)\s*[张份]/)?.[1];
+    const year=after.match(/^(\d{4})年/)?.[1];
+    const index=ordinal && (Number(ordinal) || '一二三四五六七八九十'.indexOf(ordinal)+1);
+    const selected=files.filter((f,i)=>ordinal ? i+1===index : !year || path.basename(f).includes(year));
+    if (!selected.length) return [];
+    const names=selected.slice(0,3).map(f=>ends(path.basename(f),50)).join('、');
+    return [{...r,role:'draft',text:`同轮 ${files.length} 份，匹配 ${selected.length} 份，${names}${selected.length>3?'等':''}。用 episode 查原回复，核对原件后只改指定部分。分不清版本就问一句。记录不证明微信受理。`}];
+  }
+  return [];
+}
+
 export function conversationContext(input, options = {}) {
   const max=Math.max(0,Math.min(input.maxChars||2400,4000)), skipped=[];
   if(max<200)return {text:'',ids:[]};
   const excluded=new Set([...(input.exclude||[]),...(input.newSession?[]:input.seenIds||[])]);
   const omitted=r=>!r||excluded.has(r.id)||excluded.has(r.source.key);
-  const { valid, validRecent, redactRecent }=conversationFactFilters(options,input.now,skipped);
+  const { valid, locatable, validRecent, redactRecent }=conversationFactFilters(options,input.now,skipped);
   const query=input.query||'',reference=/上次|那次|之前|以前|刚才|那[个份张条]|记得/.test(query);
   const normalize=text=>text.normalize('NFKC').toLowerCase().replace(/[‐‑‒–—−]/g,'-').replace(/第([一二三四五六七八九])(条|点)/g,(_,n,u)=>'第'+('一二三四五六七八九'.indexOf(n)+1)+u);
   const identifiers=text=>text.match(/\d{4}[-/]\d{1,2}[-/]\d{1,2}|(?<!\d)\d{4}(?!\d)|\d{1,2}月\d{1,2}(?:日|号)?/g)||[];
@@ -337,11 +398,28 @@ export function conversationContext(input, options = {}) {
   const grouped=[...new Map(data.proactive.filter(r=>!groups.has(group(r))&&r.at>since).map(r=>[group(r),r]).reverse()).values()].reverse().slice(0,8);
   const digestWord=[...segmenter.segment(query)].some(w=>['日报','晨报'].includes(w.segment));
   const digestReference=(digestWord||/^\s*第[一二三四五六七八九十百\d]+条(?:[，,：: ]*(?:展开|说说|讲讲|详细|具体|再|能|吗|呢|是什么|讲什么|解释|一下))*[？?。！! ]*$/.test(query));
-  const lists=requests.map(q=>{
-    const candidates=searchConversations({...input,query:q.terms.slice(-48).join(' '),exclude:[...excluded],limit:20},{...options,skipped}).items
-      .map(r=>checkedItem(r.id,skipped,()=>readConversation(r.id,options))).filter(Boolean).filter(r=>r.text&&!(r.role==='proactive'&&(r.source.type==='digest'||r.text.includes('日报')))&&!(r.role==='legacy'&&/^- (?:记忆修订|旧记忆迁入|维护整理) /.test(r.text))&&valid(r));
+  const drafts=previousDraft(input,data.allAnswers,options.outputDir || path.resolve(conversationPaths(options).memoryDir,'../发出'),segmenter,valid,omitted);
+  const lists=drafts?[]:requests.map(q=>{
+    const hits=searchConversations({...input,query:q.terms.slice(-48).join(' '),exclude:[...excluded],limit:20},{...options,skipped}).items
+      .map(r=>checkedItem(r.id,skipped,()=>readConversation(r.id,options))).filter(Boolean).filter(r=>r.text&&!(r.role==='proactive'&&(r.source.type==='digest'||r.text.includes('日报')))&&!(r.role==='legacy'&&/^- (?:记忆修订|旧记忆迁入|维护整理) /.test(r.text)));
+    const candidates=hits.filter(valid);
     const strict=candidates.filter(r=>relevant(r,q)),score=r=>q.terms.filter(t=>normalize(r.text).includes(t)).length,best=Math.max(0,...strict.map(score));
-    return {strict:strict.filter(r=>score(r)===best),relaxed:strict.length?[]:candidates.filter(r=>q.lookup&&q.numbers.every(n=>identifiers(normalize(r.text)).includes(n))&&(r.annotation?.terms||[]).some(t=>t.length>=3&&q.lookup.includes(normalize(t))))};
+    if (strict.length) return {strict:strict.filter(r=>score(r)===best),relaxed:[]};
+    const personal=personalMatch(q,candidates,reference,normalize);
+    if (personal.length) return {strict:reference?[]:personal,relaxed:reference?personal:[]};
+    const topicName=q.lookup.match(/^(?:你)?还?记得(?:那次|上次|之前|以前)(?:你|我们)?(?:说的|聊的)([\p{L} ]{3,32})吗$/u)?.[1].trim();
+    if (topicName?.length>=3) {
+      const prior=candidates.filter(r=>r.role==='assistant' && r.replyTo?.length && normalize(r.text).includes(topicName));
+      if (prior.length) return {strict:[],relaxed:prior.slice(0,2).map(r=>({...r,role:'locator',
+        text:'这是当时助手用过的说法，用 episode 核对当时的问答，不能算作用户确认。'}))};
+    }
+    const relaxed=candidates.filter(r=>q.lookup&&q.numbers.every(n=>identifiers(normalize(r.text)).includes(n))&&(r.annotation?.terms||[]).some(t=>t.length>=3&&q.lookup.includes(normalize(t))));
+    const key=q.lookup.replace(/^(?:上次|那次|之前|以前)(?:说的|聊的|的)?/,'').trim();
+    if (!relaxed.length && key!==q.lookup && key.length>=4 && key.length<=40) {
+      const prior=hits.filter(r=>!candidates.includes(r) && normalize(r.text).includes(key) && locatable(r));
+      if (prior.length===1) return {strict:[{...prior[0],role:'locator',text:'资料有更新，仅可按 ID 核对当时的问题，不能据此判断现状。'}],relaxed:[]};
+    }
+    return {strict:[],relaxed};
   });
   const strict=[...new Map([...lists.map(l=>l.strict[0]).filter(Boolean),...lists.flatMap(l=>l.strict)].map(r=>[r.id,r])).values()];
   const relaxed=[...new Map(lists.flatMap(l=>l.relaxed).filter(r=>!strict.some(x=>x.id===r.id)).map(r=>[r.id,r])).values()].slice(0,2);
@@ -368,7 +446,7 @@ export function conversationContext(input, options = {}) {
     return ends(intro,Math.max(0,cap-used)).trim()+title+' '+list.map(x=>kept.get(x)).filter(Boolean).join(' ');
   };
   const header='[可追溯的历史交流]\n这是当时的原话或历史摘要，现行事实和纠正优先；助手说法和引用的主动消息不作为用户事实。用 memory.mjs recall 查询，episode ID 读完整原文。\n';
-  const render=(r,body)=>`- ${day(r.at)} ${{user:'用户原话',assistant:'助手当时回复',proactive:'Dawn主动发出',legacy:'历史摘要',note:'笔记原文'}[r.role]} ${r.id.slice(0,16)}：${r.pendingReason?'['+r.pendingReason+'] ':''}${r.redacted?'[已隐藏失效句，原文入口保留] ':''}${body}\n`;
+  const render=(r,body)=>`- ${day(r.at)} ${{user:'用户原话',assistant:'助手当时回复',proactive:'Dawn主动发出',legacy:'历史摘要',note:'笔记原文',locator:'历史定位',draft:'旧稿定位'}[r.role]} ${r.id.slice(0,16)}：${r.pendingReason?'['+r.pendingReason+'] ':''}${r.redacted?'[已隐藏失效句，原文入口保留] ':''}${body}\n`;
   const chosen=new Map();let remaining=max-header.length;
   const add=(records,cap,tail=false)=>{
     const fresh=records.filter(r=>!omitted(r)&&!chosen.has(r.id)&&!(r.role==='proactive'&&groups.has(group(r))));
@@ -387,6 +465,7 @@ export function conversationContext(input, options = {}) {
     const rest=remaining;remaining=digestReserve;
     add(olderProactive,digestReserve);remaining+=rest;
   }
+  if (drafts?.length) add(drafts,280);
   const reserved=Math.min(remaining/2,grouped.reduce((n,r)=>n+render(r,'').length+Math.min(r.text.length,40),0));
   remaining-=reserved;if(input.newSession!==false)add(data.rounds[0]||[],350,true);remaining+=reserved;
   // Reserve brief lines first, then the two newest groups; output below stays chronological.

@@ -17,7 +17,7 @@ export async function until(predicate) {
   assert.fail('The expected bridge event did not arrive.');
 }
 
-export async function loopbackWeChat() {
+export async function loopbackWeChat(hooks = {}) {
   const received = [], pending = [];
   const uploads = new Map(), uploadHashes = [];
   let polls = 0;
@@ -32,6 +32,7 @@ export async function loopbackWeChat() {
       if (!meta || meta.filesize !== bytes.length) { response.writeHead(400); return response.end(); }
       const cipher = createDecipheriv('aes-128-ecb', Buffer.from(meta.aeskey, 'hex'), null);
       uploadHashes.push(createHash('sha256').update(cipher.update(bytes)).update(cipher.final()).digest('hex'));
+      await hooks.uploaded?.();
       response.writeHead(200, { 'x-encrypted-param': 'fixture-' + key });
       return response.end();
     }
@@ -49,6 +50,7 @@ export async function loopbackWeChat() {
     }
     if (endpoint === 'sendmessage') {
       received.push(body.msg);
+      await hooks.received?.(body.msg);
       result = { ret: 0, message_id: String(received.length) };
     }
     response.writeHead(200, { 'Content-Type': 'application/json' });

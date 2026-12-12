@@ -47,10 +47,11 @@ export function readyPodcastSlot(project, slot, episode, version) {
 }
 const slotFile = (home, slot) => path.join(home, 'state', 'podcast-slots', slot + '.json');
 const readGrant = (home, slot) => readTaskJson(slotFile(home, slot), null);
+const edition = t => t.podcast?.op === 'pickup' ? t.podcast : t.podcastEdition;
 export function acceptedEpisodeTask(state, episode, version, pdfSha256, except) {
-  return Object.values(state.tasks).find(t => t.id !== except && t.podcastEdition?.version === version &&
-    (t.podcastEdition.episode === episode || t.resultArtifacts?.some(a => a.name.endsWith('.pdf') && a.sha256 === pdfSha256)) &&
-    t.podcast?.op === 'produce' && t.status === 'completed' && Object.values(t.events).some(e => {
+  return Object.values(state.tasks).find(t => t.id !== except && edition(t)?.version === version &&
+    (edition(t).episode === episode || t.resultArtifacts?.some(a => a.name.endsWith('.pdf') && a.sha256 === pdfSha256)) &&
+    ['produce','pickup'].includes(t.podcast?.op) && t.status === 'completed' && Object.values(t.events).some(e => {
       if (e.kind !== 'completed' || e.inputRevision !== t.completedRevision) return false;
       const pdf = e.delivery.parts?.at(-1);
       return pdf?.status === 'wechat_accepted' && !!pdf.messageId && !pdf.lastError;
@@ -103,9 +104,14 @@ export function desktopPodcastSlot(args, { home, project, paths, now = Date.now(
     const recipient = pairedPodcastRecipient(readTaskJson(path.join(home, 'state', 'account.json'), null));
     if (!recipient) bad('owner_unavailable', '请先完成当前实例的微信配对');
     const previous = acceptedEpisodeTask(state, episode, version, pdfSha256);
-    const uncertain = !previous && Object.values(state.tasks).find(t => t.podcast?.slot?.version === version &&
-      (t.podcast.episode === episode || t.podcast.slot.pdfSha256 === pdfSha256) && Object.values(t.events).some(e =>
-        e.delivery.requestPending || e.delivery.parts?.some(p => ['wechat_accepted','unknown'].includes(p.status))));
+    const uncertain = !previous && Object.values(state.tasks).find(t => {
+      const pickup = t.podcast?.op === 'pickup', source = pickup ? t.podcast : t.podcast?.slot;
+      if (source?.version !== version || (source.episode !== episode && source.pdfSha256 !== pdfSha256)) return false;
+      if (pickup && ['queued', 'running', 'paused', 'waiting'].includes(t.status)) return true;
+      return Object.values(t.events).some(e => e.delivery.requestPending || e.delivery.status === 'unknown' ||
+        (pickup && e.kind === 'completed' && e.delivery.status !== 'withdrawn') ||
+        e.delivery.parts?.some(p => ['wechat_accepted','unknown'].includes(p.status)));
+    });
     const skipReason = previous ? 'already_delivered' : uncertain ? 'previous_partial_or_unknown' : null;
     grant = { ...input, ...bounds, pdfSha256, recipient, submittedAt: new Date(now).toISOString(), ...(skipReason ? { skipReason, previousTaskId: (previous || uncertain).id } : {}) };
     const file = slotFile(home, slot), temporary = file + '.' + randomUUID() + '.tmp';

@@ -4,6 +4,7 @@ import { currentTaskView } from './task-context.mjs';
 import { experienceView } from './task-experience.mjs';
 import { userArtifacts } from './task-delivery.mjs';
 import { currentFeedbackTargets } from './task-feedback.mjs';
+import { podcastProgress } from './personal-progress.mjs';
 
 const KINDS = ['adopted', 'new_requirement', 'correction', 'quality_issue', 'rejected', 'user_edit'];
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -89,6 +90,7 @@ export function taskReviewContext({ statePath, records = [], now = Date.now(), d
   const taskSelection = limited(summaries, 20, 12000), methodSelection = limited(experiences, 30, 6000);
   const data = { sourcePath: statePath, checkedAt: new Date(now).toISOString(), since: new Date(since).toISOString(),
     tasks: taskSelection.selected, feedback, experiences: methodSelection.selected, notifications,
+    podcastGaps: podcastProgress(state,{since,now}),
     omitted: { tasks: taskSelection.omitted, experiences: methodSelection.omitted } };
   return { data, text: JSON.stringify(data, null, 2) };
 }

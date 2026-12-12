@@ -73,14 +73,30 @@ test('clean install, QR binding, owner-only chat, restart deduplication and loca
   delete cfg.singleTextMergeSeconds;
   cfg.mergeSeconds = 0.02;
   fs.writeFileSync(configFile, JSON.stringify(cfg));
+  fs.writeFileSync(path.join(cfg.workspace, 'memory/now.md'),
+    '- [等待:proof] 等谁：印刷厂；等什么：纸张报价；复查：2030-04-10（Dawn安排）\n');
+  const tasksFile = path.join(cfg.workspace, 'state/tasks.json');
+  const tasks = JSON.parse(fs.readFileSync(tasksFile));
+  for (const [id, title, reason] of [['ink', '油墨', '等工坊回信'], ['paper', '封面', '等你确认纸张厚度']]) {
+    tasks.tasks[id] = { id, title, status: 'waiting', waitingFor: { type: 'event', reason },
+      inputRevision: 1, updatedAt: new Date().toISOString(), events: {}, attempts: [], checkpoints: [], stepIndex: 0, steps: [] };
+  }
+  fs.writeFileSync(tasksFile, JSON.stringify(tasks));
   pending.push(first, incoming('102', owner, '播客目录'));
   start();
   await until(() => received.length >= 4 && idleAfter('102'));
   const legacyStatus = JSON.parse((await run('status')).stdout);
   assert.equal(legacyStatus.singleTextMergeSeconds, cfg.mergeSeconds);
   assert.equal(legacyStatus.chatServiceTier, 'standard');
+  pending.push(incoming('106', owner, '今天有什么要我处理的？'), incoming('107', owner, '播客进度'));
+  await until(() => received.length === 6);
+  const progress = replies().find(text => text.includes('我的进展'));
+  assert.match(progress, /等你回复.*封面[\s\S]*等新进展.*油墨/);
+  assert.match(progress, /印刷厂.*纸张报价.*2030-04-10.*复查日/);
+  assert.doesNotMatch(progress, /后端|额度|已读/);
+  assert.ok(replies().some(text => /未启用播客/.test(text)));
   await stop();
-  assert.equal(received.length, 4);
+  assert.equal(received.length, 6);
   assert.ok(received.every(msg => msg.to_user_id === owner));
   const calls = fs.readFileSync(traceFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(calls.filter(call => call.args).map(call => call.args), [['debug', 'models']]);

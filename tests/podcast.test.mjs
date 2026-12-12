@@ -9,7 +9,8 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { incoming, loopbackWeChat, owner, until } from './fixtures/wechat.mjs';
-import { podcastProject } from '../bridge/lib/podcast-slot.mjs';
+import { desktopPodcastSlot, podcastProject } from '../bridge/lib/podcast-slot.mjs';
+import { runPodcastStep } from '../bridge/lib/podcast-host.mjs';
 import { createTaskRuntime } from '../bridge/lib/tasks.mjs';
 
 const exec = promisify(execFile);
@@ -19,6 +20,56 @@ const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
 const hash = data => createHash('sha256').update(data).digest('hex');
 const day = '2030-04-08';
 const noon = Date.parse(day + 'T12:10:00+08:00');
+
+test('an unresolved pickup prevents a later automatic delivery of the same edition', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dawn-repeat-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'provider'), episode = '202', version = hash(episode).slice(0, 20);
+  const schedule = path.join(project, 'out/shortreads/.schedule');
+  fs.mkdirSync(schedule, { recursive: true });
+  fs.mkdirSync(path.join(project, 'design'));
+  write(path.join(project, 'design/selection_rules.json'), { scheduled: { timezone: 'Asia/Shanghai',
+    max_per_slot: 1, iso_weekdays: [1], send_at: '12:00', send_until: '13:00' } });
+  write(path.join(schedule, day + '.json'), { status: 'ready', slot: day, episode, version, pdf_sha256: hash('sample') });
+  for (const status of ['queued', 'unknown']) {
+    const home = path.join(root, status);
+    fs.mkdirSync(path.join(home, 'state'), { recursive: true });
+    write(path.join(home, 'state/account.json'), { botId: 'fixture-bot', userId: owner });
+    const paths = { statePath: path.join(home, 'tasks.json'), controlPath: path.join(home, 'control.json'), artifactRoot: home };
+    const copy = { id: 'copy', podcast: { op: 'pickup', episode, version },
+      status: status === 'queued' ? 'queued' : 'completed',
+      events: status === 'queued' ? {} : { done: { kind: 'completed', delivery: { status } } } };
+    write(paths.statePath, { version: 1, tasks: { copy }, receipts: {} });
+    const result = desktopPodcastSlot(['submit', day, episode, version], { home, paths, project, now: noon });
+    assert.equal(result.status, 'suppressed');
+    assert.ok(!fs.existsSync(paths.controlPath));
+  }
+});
+
+test('an archived guide must match the recorded edition before a PDF can be copied', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dawn-guide-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const paths = { statePath: path.join(root, 'tasks.json'), controlPath: path.join(root, 'control.json'),
+    artifactRoot: path.join(root, 'artifacts') };
+  const dir = path.join(paths.artifactRoot, 'original', '成果', 'r1'), attempt = path.join(paths.artifactRoot, 'copy');
+  const cfg = { podcastProjectRoot: path.join(root, 'provider') };
+  for (const folder of [dir, attempt, cfg.podcastProjectRoot]) fs.mkdirSync(folder, { recursive: true });
+  const edition = { episode: '202', version: 'v2', show: '纸上工坊', title: '线装', guide: '打孔前先对齐。' };
+  const pdf = '%PDF-1.4\n% fixture\n';
+  const resultArtifacts = [['国际播客短读.pdf', pdf], ['播客记录.json', JSON.stringify(edition)]].map(([name, data]) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, data);
+    return { name, path: file, sha256: hash(data) };
+  });
+  const original = { id: 'original', status: 'completed', inputRevision: 1, completedRevision: 1, resultArtifacts,
+    podcast: { op: 'produce', slot: { episode: '202', version: 'v2', pdfSha256: hash(pdf) } },
+    podcastEdition: { ...edition, guide: '未经审核的改写' } };
+  write(paths.statePath, { version: 1, tasks: { original }, receipts: {} });
+  const task = { podcast: { op: 'pickup', parentId: 'original', episode: '202', version: 'v2' } };
+  const result = runPodcastStep({ task, paths, attempt: { id: 'try', directory: attempt, inputRevision: 1 } }, cfg);
+  await assert.rejects(result.done, /导读|版本/);
+  assert.deepEqual(fs.readdirSync(attempt), []);
+});
 
 function fixtureEdition(project, episode, title) {
   const version = hash(episode).slice(0, 20);
@@ -49,7 +100,8 @@ test('the paired reader can request, quote, save and receive an approved schedul
     static now() { return D.now() + shift; } constructor(...args) { super(...(args.length ? args : [D.now() + shift])); } };`);
   const env = { HOME: root, DAWN_HOME: home, PATH: process.env.PATH, NODE_OPTIONS: '--import=' + pathToFileURL(clock).href };
   const run = (...args) => exec(process.execPath, [cli, ...args], { env, timeout: 10000 });
-  const wechat = await loopbackWeChat();
+  const hooks = {};
+  const wechat = await loopbackWeChat(hooks);
   let bridge;
   async function stop() {
     if (!bridge || bridge.exitCode !== null || bridge.signalCode !== null) return;
@@ -125,6 +177,60 @@ test('the paired reader can request, quote, save and receive an approved schedul
   assert.ok(status.wechatAcceptedAt && status.enqueuedAt);
   assert.deepEqual(await slot('submit', ...tuple), status);
   assert.equal(wechat.uploadHashes.filter(value => value === scheduled.pdf_sha256).length, 1);
+  const replies = () => wechat.received.map(msg => msg.item_list[0].text_item?.text || '');
+  send('overview', '播客进度');
+  await until(() => replies().some(text => /202.*2\/2.*线装的书背/.test(text)));
+  // A request after the slot closes must work without calling the provider again.
+  await stop();
+  fs.renameSync(path.join(project, 'bin/shortread.py'), path.join(project, 'bin/offline.py'));
+  fs.writeFileSync(clock, fs.readFileSync(clock, 'utf8').replace('shift = ', 'shift = 3600000 + '));
+  // A desktop submission can hold the control lock while the upload or the send returns.
+  const lock = path.join(cfg.workspace, 'state/task-control.json.lock');
+  const hold = () => until(() => {
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); return true; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; return false; }
+  });
+  const release = () => fs.rmSync(lock);
+  let uploadBlocked = false, receivedWhileLocked = false;
+  hooks.uploaded = async () => {
+    if (uploadBlocked) return;
+    await hold();
+    uploadBlocked = true;
+    setTimeout(release, 400);
+  };
+  hooks.received = async msg => {
+    if (!msg.item_list[0].file_item) return;
+    await hold();
+    receivedWhileLocked = true;
+  };
+  start();
+  send('pick', '取播客 202');
+  send('pick', '取播客 202');
+  await accepted('pickup');
+  assert.ok(uploadBlocked && receivedWhileLocked);
+  release();
+  delete hooks.received;
+  assert.equal(taskFor('pickup').podcast.parentId, 'podcast-slot-' + day);
+  assert.equal(completed(taskFor('pickup')).delivery.acceptedParts, 2);
+  assert.equal(wechat.uploadHashes.filter(value => value === scheduled.pdf_sha256).length, 2);
+  assert.equal(replies().filter(text => text.includes(scheduled.guide)).length, 2);
+  assert.deepEqual(await slot('status', ...tuple), status);
+  send('again', '播客进度');
+  await until(() => replies().some(text => /202.*另行领取 2\/2/.test(text)));
+  const original = read(tasksFile).tasks['podcast-slot-' + day];
+  const previousUploads = [...wechat.uploadHashes];
+  assert.deepEqual(previousUploads, [requested.pdf_sha256, hash('# ' + requested.title + '\n\n装订师讲解书页的折法。'),
+    scheduled.pdf_sha256, scheduled.pdf_sha256]);
+  const approval = path.join(project, 'out/shortreads/.schedule', day + '.json');
+  const ready = read(approval);
+  write(approval, { ...ready, status: 'withdrawn' });
+  send('revoked', '取播客 202');
+  await until(() => replies().some(text => text.includes('审核记录有变化')));
+  write(approval, ready);
+  fs.appendFileSync(original.resultArtifacts.find(a => a.name.endsWith('.pdf')).path, 'changed');
+  send('changed', '取播客 202');
+  await until(() => Object.values(read(tasksFile).tasks).some(t => t.podcast?.op === 'pickup' && t.status === 'blocked'));
+  assert.deepEqual(wechat.uploadHashes, previousUploads);
   assert.ok(wechat.received.every(msg => msg.to_user_id === owner));
 });
 

@@ -202,12 +202,23 @@ export function createTaskRuntime(options) {
     }
     if (changes.length) task.experienceLearning = result;
   }
+  function pickupStop(podcast) {
+    const parent = state.tasks[podcast.parentId], slot = parent?.podcast?.slot;
+    if (!slot?.recipient || slot.recipient !== options.podcastRecipient?.()) return 'owner_changed';
+    if (parent.status !== 'completed' || parent.inputRevision !== parent.completedRevision ||
+        slot.version !== podcast.version || slot.episode !== podcast.episode ||
+        (options.podcastApproval && !options.podcastApproval(slot, { pickup: true }))) return 'schedule_changed';
+    return null;
+  }
   function applyCommand(request) {
     let task = state.tasks[request.taskId];
     if (request.action === 'podcast') {
       if (!options.podcastEnabled) throw taskError('PODCAST_DISABLED', '本机尚未启用播客对接');
       if (task?.podcast) return task;
       const definition = podcastDefinition(request, state);
+      if (definition.podcast.op === 'pickup') {
+        if (pickupStop(definition.podcast)) throw taskError('PODCAST_REQUEST', '绑定或审核记录有变化，不能领取原版。');
+      }
       if (definition.podcast.op === 'produce' && definition.podcast.selector !== '挑一期') {
         const ongoing = Object.values(state.tasks).find(t => t.podcast?.op === 'produce' && !t.podcast.slot && ['queued', 'running'].includes(t.status)
           && t.podcast.selector === definition.podcast.selector);
@@ -413,12 +424,14 @@ export function createTaskRuntime(options) {
   function checkPodcastSlots() {
     let changed = false;
     for (const task of Object.values(state.tasks)) {
-      const slot = task.podcast?.slot;
-      if (!slot || task.slotStop || task.status === 'blocked') continue;
+      const slot = task.podcast?.slot, pickup = task.podcast?.op === 'pickup';
+      if ((!slot && !pickup) || task.slotStop || task.status === 'blocked') continue;
       const completed = Object.values(task.events).find(e => e.kind === 'completed');
       if (completed?.delivery.status === 'wechat_accepted' || completed?.delivery.reason === 'artifact_unavailable') continue;
+      if (pickup && (task.status === 'cancelled' || terminalDelivery.has(completed?.delivery.status))) continue;
       const recipient = options.podcastRecipient?.(), clock = Date.parse(now());
-      const reason = recipient && recipient !== slot.recipient ? 'owner_changed'
+      const reason = pickup ? pickupStop(task.podcast)
+        : recipient && recipient !== slot.recipient ? 'owner_changed'
         : acceptedEpisodeTask(state, slot.episode, slot.version, slot.pdfSha256, task.id) ? 'already_delivered'
         : completed?.delivery.status === 'unknown' ? 'unconfirmed_part' : clock >= slot.expiresAt ? 'slot_expired'
         : options.podcastApproval && !options.podcastApproval(slot) ? 'schedule_changed' : null;

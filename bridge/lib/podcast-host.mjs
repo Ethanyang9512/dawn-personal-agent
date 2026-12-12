@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { readTasks, writeTaskJson } from './task-protocol.mjs';
 import { readConversation } from './conversation-memory.mjs';
 import { listNotebook, readNotebook, saveDraft } from './dawn-notebook.mjs';
@@ -87,13 +88,30 @@ function accept(result, context, project) {
   }
   return { record, summary: display(summary) };
 }
-function saveEpisode(context, cfg) {
-  if (!cfg.obsidianVault) fail('Dawn 尚未配置收藏用的 Obsidian 笔记库');
+function originalEpisode(context) {
   const spec = context.task.podcast, parent = readTasks(context.paths).tasks[spec.parentId];
   const edition = parent?.podcastEdition, artifact = parent?.resultArtifacts.find(a => a.name === '国际播客短读.pdf');
   if (!edition || edition.episode !== spec.episode || edition.version !== spec.version || !artifact ||
-    fs.realpathSync(artifact.path) !== path.join(fs.realpathSync(context.paths.artifactRoot), parent.id, '成果', 'r' + parent.completedRevision, artifact.name) ||
-    hash(fs.readFileSync(artifact.path)) !== artifact.sha256) fail('已交付短读发生变化，无法按原版收藏');
+    fs.realpathSync(artifact.path) !== path.join(fs.realpathSync(context.paths.artifactRoot), parent.id, '成果', 'r' + parent.completedRevision, artifact.name)) fail('原版短读的版本或位置已变化，需核对');
+  const bytes = fs.readFileSync(artifact.path);
+  if (hash(bytes) !== artifact.sha256) fail('原版短读已变化，需核对');
+  return { parent, edition, artifact, bytes };
+}
+function pickupEpisode(context) {
+  const { parent, edition, artifact, bytes } = originalEpisode(context), slot = parent.podcast.slot;
+  if (parent.status !== 'completed' || parent.inputRevision !== parent.completedRevision || slot?.pdfSha256 !== artifact.sha256 ||
+      slot.episode !== edition.episode || slot.version !== edition.version || artifact.audience === 'internal') fail('原版与审核记录不一致，未交付');
+  const record = parent.resultArtifacts.find(a => a.name === '播客记录.json');
+  if (!record || fs.realpathSync(record.path) !== path.join(path.dirname(fs.realpathSync(artifact.path)), record.name))
+    fail('原版导读位置已变化，未交付');
+  const archived = fs.readFileSync(record.path);
+  if (hash(archived) !== record.sha256 || !isDeepStrictEqual(JSON.parse(archived), edition)) fail('原版导读与存档不一致，未交付');
+  fs.writeFileSync(path.join(context.attempt.directory, artifact.name), bytes, { flag: 'wx', mode: 0o600 });
+  return { record: edition, summary: display(clip(edition.show + ' · ' + edition.title, 260) + '\n\n' + edition.guide) };
+}
+function saveEpisode(context, cfg) {
+  if (!cfg.obsidianVault) fail('Dawn 尚未配置收藏用的 Obsidian 笔记库');
+  const spec = context.task.podcast, { edition, artifact } = originalEpisode(context);
   const options = { memoryDir: path.join(cfg.workspace, 'memory'), journalPath: path.join(cfg.workspace, 'state/memory-transaction.json'),
     indexPath: path.join(cfg.workspace, 'state/conversations.sqlite'), vaultDir: cfg.obsidianVault };
   const sourceId = hash('wechat:' + spec.sourceId), source = readConversation(sourceId, options);
@@ -122,7 +140,7 @@ export function runPodcastStep(context, cfg) {
     if (error.code === 'PODCAST_HOST') throw error;
     fail('本次办理所需的节目文件或收藏笔记无法核验，请核对原资料。');
   };
-  if (spec.op === 'save') return { done: Promise.resolve().then(() => checkpoint(saveEpisode(context, cfg))).catch(reportError), cancel() {} };
+  if (spec.op === 'save' || spec.op === 'pickup') return { done: Promise.resolve().then(() => checkpoint(spec.op === 'pickup' ? pickupEpisode(context) : saveEpisode(context, cfg))).catch(reportError), cancel() {} };
   // One fixed interpreter, script and argument grammar. No chat-supplied cwd, environment, files or shell.
   const script = path.join(root, 'bin/shortread.py');
   if (!fs.existsSync(script) || fs.realpathSync(script) !== script) fail('请在宿主制作端的 bin 目录安装 shortread.py');
